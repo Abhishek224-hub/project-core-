@@ -1,0 +1,276 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <WebSocketsServer.h>
+#include <ArduinoJson.h>
+#include <DHT.h>
+
+// WiFi Credentials
+const char* ssid = "OnePlus 9RT 5G";
+const char* password = "1234567890";
+
+// DHT11 Sensor
+#define DHTPIN 15
+#define DHTTYPE DHT11
+DHT dht(DHTPIN, DHTTYPE);
+
+// Ultrasonic Sensor
+#define TRIG_PIN 5
+#define ECHO_PIN 18
+#define FLOOD_LEVEL_THRESHOLD 6.0   // Send alert when level ≤ 6cm
+
+// Rain Sensor
+#define RAIN_SENSOR_PIN 4
+
+// Solenoid Valves
+#define SOLENOID1 25
+#define SOLENOID2 26
+#define SOLENOID3 27
+
+// GSM Module (A7670C)
+HardwareSerial gsmSerial(1);
+#define SIM_TX 16
+#define SIM_RX 17
+const char PHONE_NUMBER[] = "+919158964019"; // change this!
+
+// Web Server & WebSocket
+WebServer server(80);
+WebSocketsServer webSocket(81);
+
+// Alert Flags
+bool floodAlertSent = false;
+bool rainAlertSent = false;
+bool valve1State = false;
+bool valve2State = false;
+bool valve3State = false;
+
+// Function Declarations
+void handleRoot();
+void toggleValve(int valve);
+void sendSensorData();
+float getWaterLevel();
+void checkFlood();
+void checkRain();
+void sendSMS(String message);
+void makeCall();
+void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length);
+void checkWiFi();
+
+void setup() {
+  Serial.begin(115200);
+  gsmSerial.begin(115200, SERIAL_8N1, SIM_TX, SIM_RX);
+
+  // Pin Setup
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(RAIN_SENSOR_PIN, INPUT_PULLUP);
+  pinMode(SOLENOID1, OUTPUT);
+  pinMode(SOLENOID2, OUTPUT);
+  pinMode(SOLENOID3, OUTPUT);
+
+  digitalWrite(SOLENOID1, LOW);
+  digitalWrite(SOLENOID2, LOW);
+  digitalWrite(SOLENOID3, LOW);
+
+  dht.begin();
+
+  // WiFi Setup
+  Serial.print("Connecting to WiFi...");
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\n✅ WiFi Connected!");
+  Serial.print("ESP32 IP Address: ");
+  Serial.println(WiFi.localIP());
+
+  // GSM Initialization
+  Serial.println("Initializing GSM...");
+  gsmSerial.println("AT");
+  delay(500);
+  gsmSerial.println("AT+CMGF=1");
+  delay(500);
+  gsmSerial.println("AT+CSQ");
+  delay(500);
+  gsmSerial.println("AT+CREG?");
+  delay(500);
+  Serial.println("✅ GSM Module Ready!");
+
+  // Web Server Setup
+  server.on("/", handleRoot);
+  server.on("/toggleValve1", []() { toggleValve(1); server.send(200, "text/plain", "Valve1 toggled"); });
+  server.on("/toggleValve2", []() { toggleValve(2); server.send(200, "text/plain", "Valve2 toggled"); });
+  server.on("/toggleValve3", []() { toggleValve(3); server.send(200, "text/plain", "Valve3 toggled"); });
+
+  server.begin();
+  webSocket.begin();
+  webSocket.onEvent(webSocketEvent);
+
+  Serial.println("✅ System Ready!");
+}
+
+void loop() {
+  checkWiFi();
+  server.handleClient();
+  webSocket.loop();
+
+  sendSensorData();
+  checkFlood();
+  checkRain();
+
+  delay(1000);
+}
+
+// ------------------------ WiFi Check ------------------------
+void checkWiFi() {
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.reconnect();
+  }
+}
+
+// ------------------------ Web Root ------------------------
+void handleRoot() {
+  String html = R"rawliteral(
+  <!DOCTYPE html>
+  <html>
+  <head><title>ESP32 Water Management</title>
+  <meta name='viewport' content='width=device-width, initial-scale=1'>
+  <style>
+    body{font-family:Arial;margin:20px;}
+    .card{background:#f2f2f2;padding:15px;border-radius:10px;margin-bottom:15px;}
+    button{padding:10px 15px;background:#008CBA;color:white;border:none;border-radius:5px;}
+    button:hover{background:#005f73;}
+  </style>
+  </head>
+  <body>
+    <h2>Smart Water Management</h2>
+    <div class='card'>
+      <p><b>Temperature:</b> <span id='t'>--</span> °C</p>
+      <p><b>Humidity:</b> <span id='h'>--</span> %</p>
+      <p><b>Water Level:</b> <span id='wl'>--</span> cm</p>
+      <p><b>Rain Status:</b> <span id='rain'>--</span></p>
+    </div>
+    <div class='card'>
+      <p>Valve 1: <span id='v1'>OFF</span> <button onclick='fetch("/toggleValve1")'>Toggle</button></p>
+      <p>Valve 2: <span id='v2'>OFF</span> <button onclick='fetch("/toggleValve2")'>Toggle</button></p>
+      <p>Valve 3: <span id='v3'>OFF</span> <button onclick='fetch("/toggleValve3")'>Toggle</button></p>
+    </div>
+    <script>
+      var ws = new WebSocket('ws://' + window.location.hostname + ':81/');
+      ws.onmessage = function(event) {
+        var data = JSON.parse(event.data);
+        document.getElementById('t').innerText = data.temperature;
+        document.getElementById('h').innerText = data.humidity;
+        document.getElementById('wl').innerText = data.waterLevel;
+        document.getElementById('rain').innerText = data.rain;
+        document.getElementById('v1').innerText = data.valve1;
+        document.getElementById('v2').innerText = data.valve2;
+        document.getElementById('v3').innerText = data.valve3;
+      };
+    </script>
+  </body></html>
+  )rawliteral";
+  server.send(200, "text/html", html);
+}
+
+// ------------------------ Send Sensor Data ------------------------
+void sendSensorData() {
+  StaticJsonDocument<256> doc;
+
+  float temp = dht.readTemperature();
+  float hum = dht.readHumidity();
+  float waterLevel = getWaterLevel();
+
+  if (isnan(temp) || isnan(hum)) {
+    Serial.println("❌ DHT read failed!");
+    return;
+  }
+
+  doc["temperature"] = temp;
+  doc["humidity"] = hum;
+  doc["waterLevel"] = waterLevel;
+  doc["rain"] = digitalRead(RAIN_SENSOR_PIN) == LOW ? "Raining" : "No Rain";
+  doc["valve1"] = valve1State ? "ON" : "OFF";
+  doc["valve2"] = valve2State ? "ON" : "OFF";
+  doc["valve3"] = valve3State ? "ON" : "OFF";
+
+  char buffer[256];
+  size_t len = serializeJson(doc, buffer);
+  webSocket.broadcastTXT(buffer, len);
+}
+
+// ------------------------ Ultrasonic Function ------------------------
+float getWaterLevel() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000UL); // 30ms timeout
+  if (duration == 0) return -1;  // no echo
+  return (duration * 0.0343) / 2.0;
+}
+
+// ------------------------ Flood Detection ------------------------
+void checkFlood() {
+  float distance = getWaterLevel();
+  if (distance > 0 && distance <= FLOOD_LEVEL_THRESHOLD && !floodAlertSent) {
+    sendSMS("⚠️ Flood Alert! Water Level Critical: " + String(distance) + " cm");
+    makeCall();
+    floodAlertSent = true;
+  } else if (distance > FLOOD_LEVEL_THRESHOLD) {
+    floodAlertSent = false;
+  }
+}
+
+// ------------------------ Rain Detection ------------------------
+void checkRain() {
+  int rainStatus = digitalRead(RAIN_SENSOR_PIN);
+  if (rainStatus == LOW && !rainAlertSent) {
+    sendSMS("🌧️ Rain Alert! Rain detected.");
+    makeCall();
+    rainAlertSent = true;
+  } else if (rainStatus == HIGH) {
+    rainAlertSent = false;
+  }
+}
+
+// ------------------------ Valve Toggle ------------------------
+void toggleValve(int valve) {
+  if (valve == 1) { valve1State = !valve1State; digitalWrite(SOLENOID1, valve1State); }
+  if (valve == 2) { valve2State = !valve2State; digitalWrite(SOLENOID2, valve2State); }
+  if (valve == 3) { valve3State = !valve3State; digitalWrite(SOLENOID3, valve3State); }
+  sendSensorData();
+}
+
+// ------------------------ GSM Functions ------------------------
+void sendSMS(String message) {
+  gsmSerial.println("AT+CMGF=1");
+  delay(300);
+  gsmSerial.print("AT+CMGS=\"");
+  gsmSerial.print(PHONE_NUMBER);
+  gsmSerial.println("\"");
+  delay(300);
+  gsmSerial.print(message);
+  gsmSerial.write(26);  // Ctrl+Z
+  delay(2000);
+  Serial.println("📨 SMS Sent: " + message);
+}
+
+void makeCall() {
+  gsmSerial.print("ATD");
+  gsmSerial.print(PHONE_NUMBER);
+  gsmSerial.println(";");
+  delay(10000);
+  gsmSerial.println("ATH");
+  Serial.println("📞 Call Triggered");
+}
+
+// ------------------------ WebSocket ------------------------
+void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+  if (type == WStype_CONNECTED) {
+    IPAddress ip = webSocket.remoteIP(num);
+    Serial.printf("Client [%u] connected from %s\n", num, ip.toString().c_str());
+  }
+}
